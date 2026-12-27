@@ -1,0 +1,91 @@
+# MarketHub : un seul lancement  ->  docker compose up --build
+# Seuls la gateway (8080) et la console RabbitMQ (15672) sont exposées : les services restent
+# dans le réseau interne (zone interne de la vue physique de la partie A).
+name: markethub
+
+x-service-env: &common-env
+  RABBITMQ_HOST: rabbitmq
+
+services:
+  rabbitmq:
+    image: rabbitmq:3.13-management
+    ports:
+      - "5672:5672"
+      - "15672:15672"      # console : http://localhost:15672  (guest / guest)
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+    volumes:
+      - ./docker/mysql/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-proot"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+
+  catalog-service:
+    build: { context: ., args: { MODULE: catalog-service } }
+    restart: on-failure
+    depends_on: { rabbitmq: { condition: service_healthy }, mysql: { condition: service_healthy } }
+    environment:
+      <<: *common-env
+      SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/markethub_catalog?serverTimezone=UTC&allowPublicKeyRetrieval=true&useSSL=false
+      SPRING_DATASOURCE_USERNAME: catalog_user
+      SPRING_DATASOURCE_PASSWORD: catalog_pwd
+
+  order-service:
+    build: { context: ., args: { MODULE: order-service } }
+    restart: on-failure
+    depends_on: { rabbitmq: { condition: service_healthy }, mysql: { condition: service_healthy } }
+    environment:
+      <<: *common-env
+      SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/markethub_orders?serverTimezone=UTC&allowPublicKeyRetrieval=true&useSSL=false
+      SPRING_DATASOURCE_USERNAME: orders_user
+      SPRING_DATASOURCE_PASSWORD: orders_pwd
+
+  inventory-service:
+    build: { context: ., args: { MODULE: inventory-service } }
+    restart: on-failure
+    depends_on: { rabbitmq: { condition: service_healthy }, mysql: { condition: service_healthy } }
+    environment:
+      <<: *common-env
+      SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/markethub_inventory?serverTimezone=UTC&allowPublicKeyRetrieval=true&useSSL=false
+      SPRING_DATASOURCE_USERNAME: inventory_user
+      SPRING_DATASOURCE_PASSWORD: inventory_pwd
+      # DÉMO du scénario 3 uniquement : les commandes de ce client déclenchent une erreur technique.
+      # À supprimer en dehors de la démonstration.
+      MARKETHUB_DEMO_POISON_CUSTOMER: poison
+
+  payout-service:
+    build: { context: ., args: { MODULE: payout-service } }
+    restart: on-failure
+    depends_on: { rabbitmq: { condition: service_healthy }, mysql: { condition: service_healthy } }
+    environment:
+      <<: *common-env
+      SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/markethub_payout?serverTimezone=UTC&allowPublicKeyRetrieval=true&useSSL=false
+      SPRING_DATASOURCE_USERNAME: payout_user
+      SPRING_DATASOURCE_PASSWORD: payout_pwd
+
+  gateway-service:
+    build: { context: ., args: { MODULE: gateway-service } }
+    restart: on-failure
+    depends_on: [catalog-service, order-service, inventory-service, payout-service]
+    ports:
+      - "8080:8080"
+    environment:
+      CATALOG_URL: http://catalog-service:8081
+      ORDER_URL: http://order-service:8082
+      INVENTORY_URL: http://inventory-service:8083
+      PAYOUT_URL: http://payout-service:8084
+      TRUSTED_PROXIES: ".*"       # démo : accepte les en-têtes X-Forwarded-* (Swagger derrière la gateway)
+
+volumes:
+  mysql-data:
